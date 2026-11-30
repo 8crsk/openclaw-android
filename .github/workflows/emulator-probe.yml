@@ -1,5 +1,10 @@
 # Throwaway probe: can a free GitHub runner host an Android emulator on which the
 # app's arm64 libnode.so can spawn child processes? Not for merging.
+#
+# Run 1 answered: ubuntu-24.04-arm has no /dev/kvm and sdkmanager has no aarch64-host
+# emulator; on ubuntu-latest, API 30 children SIGSEGV but API 34 spawned 20/20.
+# Run 2: the full stress (probe/t3.js: 100 spawns, a spawn counts only if it exits 0 with
+# the right output, 5 s per child before it counts as hung), quiet and load, at 2 and 4 cores.
 name: emulator-probe
 on:
   push:
@@ -9,66 +14,15 @@ on:
 permissions:
   contents: read
 
-env:
-  # 20 x `sh -c 'echo x'` and one node child; a spawn counts only if it exits 0 with the right output.
-  SPAWN_JS: |
-    const cp = require('child_process');
-    let ok = 0, bad = [], t0 = Date.now();
-    for (let i = 0; i < 20; i++) {
-      const r = cp.spawnSync('/system/bin/sh', ['-c', 'echo x'], { timeout: 10000 });
-      if (r.status === 0 && String(r.stdout).trim() === 'x') ok++;
-      else bad.push({ status: r.status, signal: r.signal, err: r.error && r.error.code });
-    }
-    const n = cp.spawnSync(process.execPath, ['-e', 'console.log(1+1)'], { timeout: 60000 });
-    console.log(JSON.stringify({ sh_ok: ok, sh_bad: bad.slice(0, 3), node_child: { status: n.status, signal: n.signal, out: String(n.stdout).trim() }, ms: Date.now() - t0 }));
-
 jobs:
-  # The only route to native arm64 Android: arm64 host + KVM + an aarch64 emulator build.
-  arm64-host:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    steps:
-      - name: Host facts
-        run: |
-          uname -m; nproc; free -g | head -2
-          lscpu | grep -iE 'model name|vendor|flags' | head -5 || true
-          ls -l /dev/kvm && echo "KVM_DEVICE=yes" || echo "KVM_DEVICE=no"
-          dmesg 2>/dev/null | grep -i kvm | head -5 || true
-      - name: Enable KVM for the runner user (if present)
-        id: kvm
-        run: |
-          if [ -e /dev/kvm ]; then
-            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-            sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-            python3 -c "import os; os.close(os.open('/dev/kvm', os.O_RDWR)); print('KVM_OPEN=ok')" && echo "usable=yes" >> "$GITHUB_OUTPUT"
-          else
-            echo "usable=no" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - name: Does sdkmanager offer an emulator that runs on this host?
-        continue-on-error: true
-        run: |
-          mkdir -p "$HOME/sdk/cmdline-tools"
-          curl -fsSL -o /tmp/clt.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
-          unzip -q /tmp/clt.zip -d "$HOME/sdk/cmdline-tools" && mv "$HOME/sdk/cmdline-tools/cmdline-tools" "$HOME/sdk/cmdline-tools/latest"
-          SDKM="$HOME/sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=$HOME/sdk"
-          yes | $SDKM --licenses >/dev/null
-          $SDKM --install emulator platform-tools
-          file "$HOME/sdk/emulator/emulator" "$HOME/sdk/emulator/qemu/"*/* 2>/dev/null | head -5
-          "$HOME/sdk/emulator/emulator" -version || echo "EMULATOR_RUNS=no"
-
-  # Control: x64 runner with KVM. Expected to reproduce the local result (x86_64 image +
-  # ndk_translation => spawned children crash or hang), confirming it isn't the Windows host.
   x64-translation:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        api: [30, 34]
+        api: [34]
+        cores: [2, 4]
     steps:
       - uses: actions/checkout@v4
       - run: ./scripts/fetch-node-libs.sh
@@ -76,16 +30,16 @@ jobs:
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-      - run: printf '%s' "$SPAWN_JS" > spawn.js
       - uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: ${{ matrix.api }}
           target: google_apis
           arch: x86_64
+          cores: ${{ matrix.cores }}
           disable-animations: true
           script: |
             adb push app/src/main/jniLibs/arm64-v8a /data/local/tmp/nl > /dev/null
-            adb push spawn.js /data/local/tmp/spawn.js > /dev/null
+            adb push probe/t3.js /data/local/tmp/t3.js > /dev/null
             adb shell chmod 755 /data/local/tmp/nl/libnode.so
-            adb shell getprop ro.product.cpu.abilist
-            adb shell "cd /data/local/tmp && timeout 300 env NDK_TRANSLATION_GUEST_LD_LIBRARY_PATH=/data/local/tmp/nl ./nl/libnode.so spawn.js; echo EXIT=\$?"
+            adb shell "getprop ro.product.cpu.abilist; getprop ro.dalvik.vm.native.bridge; nproc"
+            adb shell "cd /data/local/tmp && for m in quiet quiet quiet load load load; do timeout 900 env NDK_TRANSLATION_GUEST_LD_LIBRARY_PATH=/data/local/tmp/nl ./nl/libnode.so t3.js 100 \$m || echo TIMEOUT_OR_FAIL rc=\$?; done"
